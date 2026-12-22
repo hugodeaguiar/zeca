@@ -7,28 +7,60 @@ const state = {
   activeWalletId: null
 };
 
+let sessionExpiryTimer = null;
+
+function clearSession() {
+  if (sessionExpiryTimer) {
+    clearTimeout(sessionExpiryTimer);
+    sessionExpiryTimer = null;
+  }
+  localStorage.removeItem('zeca_token');
+  localStorage.removeItem('zeca_userId');
+  state.user = null;
+}
+
+function expireSession() {
+  clearSession();
+  showAuthScreen();
+  showToast('Sessão expirada. Faça login novamente.', 'danger');
+}
+
+function scheduleSessionExpiry(expiresAt) {
+  if (sessionExpiryTimer) {
+    clearTimeout(sessionExpiryTimer);
+    sessionExpiryTimer = null;
+  }
+  if (!expiresAt) return;
+  const remainingMs = new Date(expiresAt).getTime() - Date.now();
+  if (remainingMs <= 0) {
+    expireSession();
+    return;
+  }
+  sessionExpiryTimer = setTimeout(expireSession, remainingMs);
+}
+
 // ================= CLIENTE DE API (COMUNICAÇÃO BACKEND) =================
 const API = {
   baseUrl: '/api',
 
   async request(path, options = {}) {
-    const userId = localStorage.getItem('zeca_userId');
     const headers = {
       'Content-Type': 'application/json',
       ...options.headers,
     };
 
-    if (userId) {
-      headers['Authorization'] = `Bearer ${userId}`;
-    }
-
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...options,
       headers,
+      credentials: 'same-origin',
     });
 
     const data = await response.json();
     if (!response.ok) {
+      if (response.status === 401 && !path.startsWith('/auth/')) {
+        clearSession();
+        showAuthScreen();
+      }
       throw new Error(data.error || 'Erro na requisição.');
     }
     return data;
@@ -46,6 +78,14 @@ const API = {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
+    },
+    async logout() {
+      return API.request('/auth/logout', {
+        method: 'POST',
+      });
+    },
+    async getSession() {
+      return API.request('/auth/session');
     },
     async getMe() {
       return API.request('/auth/me');
@@ -438,9 +478,10 @@ function renderWalletsGrid() {
         </div>
         <h2 style="margin-top: 0.5rem;">Nenhuma carteira criada</h2>
         <p class="text-muted" style="margin-bottom: 0.5rem;">Crie carteiras para gerenciar seus diferentes objetivos financeiros.</p>
-        <button class="btn btn-primary" onclick="openWalletDialog()"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block; vertical-align:-2px; margin-right:3px;"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Criar Minha Primeira Carteira</button>
+        <button type="button" class="btn btn-primary btn-create-first-wallet"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block; vertical-align:-2px; margin-right:3px;"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg> Criar Minha Primeira Carteira</button>
       </div>
     `;
+    container.querySelector('.btn-create-first-wallet').addEventListener('click', () => openWalletDialog());
     return;
   }
 
@@ -483,7 +524,7 @@ function renderWalletsGrid() {
       </div>
       
       ${ownerHtml}
-      <p class="wallet-date">Prazo: ${formatDateBR(w.end_date)}</p>
+      <p class="wallet-date">Prazo: ${escapeHTML(formatDateBR(w.end_date))}</p>
       
       <div class="wallet-current-info">
         <span class="wallet-goal-info">Valor Acumulado</span>
@@ -613,8 +654,8 @@ async function showWalletDetails(walletId) {
           <td class="${assetYield >= 0 ? 'text-success' : 'text-danger'} text-bold">
             ${assetYield >= 0 ? '+' : ''}${formatBRL(assetYield)} (${assetYieldPercent.toFixed(1)}%)
           </td>
-          <td>${formatDateBR(a.created_date)}</td>
-          <td>${formatDateBR(a.expiration_date)}</td>
+          <td>${escapeHTML(formatDateBR(a.created_date))}</td>
+          <td>${escapeHTML(formatDateBR(a.expiration_date))}</td>
           <td>
             <div class="asset-actions">
               <button class="btn-table-action update" title="Atualizar preço rápido" data-id="${a.id}"><svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2.5" fill="none" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block; vertical-align:-1px; margin-right:3px;"><line x1="12" y1="1" x2="12" y2="23"></line><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path></svg> Valor</button>
@@ -753,15 +794,15 @@ async function confirmDeleteAsset(asset) {
 
 // ================= INICIALIZAÇÃO DA SESSÃO DO USUÁRIO =================
 async function checkAuth() {
-  const userId = localStorage.getItem('zeca_userId');
-  if (!userId) {
-    showAuthScreen();
-    return;
-  }
-
   try {
-    const data = await API.auth.getMe();
+    const data = await API.auth.getSession();
+    if (!data.authenticated || !data.user) {
+      clearSession();
+      showAuthScreen();
+      return;
+    }
     state.user = data.user;
+    scheduleSessionExpiry(data.expiresAt);
     
     // Atualiza nome exibido
     document.getElementById('user-name-display').innerText = state.user.name;
@@ -771,8 +812,8 @@ async function checkAuth() {
 
     showAppScreen();
   } catch (error) {
-    console.error('Falha de sessão ativa:', error);
-    localStorage.removeItem('zeca_userId');
+    console.error('Falha ao verificar sessão:', error);
+    clearSession();
     showAuthScreen();
   }
 }
@@ -806,8 +847,8 @@ document.getElementById('login-form').onsubmit = async (e) => {
   const password = document.getElementById('login-password').value;
 
   try {
-    const data = await API.auth.login(email, password);
-    localStorage.setItem('zeca_userId', data.user.id);
+    await API.auth.login(email, password);
+    clearSession();
     showToast('Bem-vindo ao Zeca!');
     checkAuth();
   } catch (error) {
@@ -830,8 +871,8 @@ document.getElementById('register-form').onsubmit = async (e) => {
   const password = document.getElementById('reg-password').value;
 
   try {
-    const data = await API.auth.register(name, email, password);
-    localStorage.setItem('zeca_userId', data.user.id);
+    await API.auth.register(name, email, password);
+    clearSession();
     showToast('Conta criada com sucesso!');
     checkAuth();
   } catch (error) {
@@ -990,10 +1031,11 @@ async function loadSharesList() {
             <strong>${escapeHTML(user.name)}</strong><br>
             <small class="text-muted">${escapeHTML(user.email)}</small>
           </div>
-          <button class="btn-table-action delete" title="Revogar acesso" onclick="revokeShare(${user.id})">
+          <button type="button" class="btn-table-action delete" title="Revogar acesso">
             <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
           </button>
         `;
+        li.querySelector('.btn-table-action.delete').addEventListener('click', () => window.revokeShare(user.id));
         shareMembersUl.appendChild(li);
       });
     }
@@ -1076,9 +1118,13 @@ document.getElementById('btn-new-asset').onclick = () => openAssetDialog();
 document.getElementById('btn-back-to-wallets').onclick = () => showView('wallets');
 
 // Logout (Sair)
-const logout = () => {
-  localStorage.removeItem('zeca_userId');
-  state.user = null;
+const logout = async () => {
+  try {
+    await API.auth.logout();
+  } catch (error) {
+    console.error('Erro ao encerrar sessão no servidor:', error);
+  }
+  clearSession();
   showAuthScreen();
 };
 document.getElementById('logout-btn').onclick = logout;
