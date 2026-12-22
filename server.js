@@ -532,6 +532,6 @@ app.use((req, res) => {
 });
 
 // Inicia o servidor
-app.listen(PORT, () => {
+app.listen(PORT,'127.0.0.1', () => {
   console.log(`Servidor rodando em http://localhost:${PORT}`);
 });
