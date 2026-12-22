@@ -9,6 +9,8 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const SESSION_LIFETIME_MS = 24 * 60 * 60 * 1000; // 1 dia
+const SESSION_COOKIE_NAME = 'zeca_session';
 
 // Inicializa o banco de dados SQLite
 const db = new DatabaseSync('zeca.db');
@@ -61,9 +63,84 @@ db.exec(`
   );
 `);
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+`);
+
+db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);');
+db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+
 // Middlewares
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
+  if (isHttpsRequest(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+// CSRF defense in depth: bloqueia requisições cross-origin que alteram estado
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  try {
+    const originHost = new URL(origin).host;
+    const requestHost = req.headers.host;
+    if (!requestHost || originHost !== requestHost) {
+      return res.status(403).json({ error: 'Origem da requisição não permitida.' });
+    }
+    return next();
+  } catch {
+    return res.status(403).json({ error: 'Origem da requisição inválida.' });
+  }
+});
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+// Helpers de Validação
+function getTrimmedString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isValidIsoDate(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return false;
+  const parsed = new Date(`${trimmed}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(trimmed);
+}
+
+function parseOptionalDate(value) {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, value: null };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!isValidIsoDate(trimmed)) return { ok: false, value: null };
+  return { ok: true, value: trimmed };
+}
+
+function parseNonNegativeNumber(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return parsed;
+}
 
 // Helpers de Autorização
 function hasWalletAccess(walletId, userId) {
@@ -79,25 +156,111 @@ function isWalletOwner(walletId, userId) {
   return !!wallet;
 }
 
+// Helpers de Sessão
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function createSession(userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const expiresAt = now + SESSION_LIFETIME_MS;
+
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
+  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
+    .run(hashToken(token), userId, now, expiresAt);
+
+  return { token, expiresAt: new Date(expiresAt).toISOString() };
+}
+
+function isHttpsRequest(req) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return req.secure || forwardedProto === 'https';
+}
+
+function setSessionCookie(req, res, token) {
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    maxAge: SESSION_LIFETIME_MS,
+    path: '/'
+  });
+}
+
+function clearSessionCookie(req, res) {
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    path: '/'
+  });
+}
+
+function getSessionCookie(cookieHeader) {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    const rawValue = part.slice(eqIdx + 1).trim();
+    try {
+      return decodeURIComponent(rawValue) || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function lookupSession(token) {
+  if (!token) return { status: 'missing' };
+
+  const tokenHash = hashToken(token);
+  const session = db.prepare(`
+    SELECT s.token, s.expires_at, u.id, u.name, u.email
+    FROM sessions s
+    JOIN users u ON s.user_id = u.id
+    WHERE s.token = ?
+  `).get(tokenHash);
+
+  if (!session) {
+    return { status: 'invalid' };
+  }
+
+  if (session.expires_at <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(tokenHash);
+    return { status: 'expired' };
+  }
+
+  return {
+    status: 'valid',
+    user: { id: session.id, name: session.name, email: session.email },
+    session: { tokenHash: session.token, expiresAt: new Date(session.expires_at).toISOString() }
+  };
+}
+
 // Middleware de Autenticação
 function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Não autorizado. Faça login para continuar.' });
-  }
-
-  const userId = parseInt(authHeader.split(' ')[1], 10);
-  if (isNaN(userId)) {
-    return res.status(401).json({ error: 'Sessão inválida. Faça login novamente.' });
-  }
+  const token = getSessionCookie(req.headers.cookie);
 
   try {
-    const stmt = db.prepare('SELECT * FROM users WHERE id = ?');
-    const user = stmt.get(userId);
-    if (!user) {
-      return res.status(401).json({ error: 'Usuário não encontrado.' });
+    const result = lookupSession(token);
+    if (result.status === 'missing') {
+      return res.status(401).json({ error: 'Não autorizado. Faça login para continuar.' });
     }
-    req.user = user;
+    if (result.status === 'invalid') {
+      clearSessionCookie(req, res);
+      return res.status(401).json({ error: 'Sessão inválida. Faça login novamente.' });
+    }
+    if (result.status === 'expired') {
+      clearSessionCookie(req, res);
+      return res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
+    }
+
+    req.user = result.user;
+    req.session = result.session;
     next();
   } catch (error) {
     console.error('Erro na autenticação:', error);
@@ -109,37 +272,43 @@ function requireAuth(req, res, next) {
 
 // Registrar Usuário
 app.post('/api/auth/register', (req, res) => {
-  const { name, email, password } = req.body;
+  const { name, email, password } = req.body || {};
+  const trimmedName = getTrimmedString(name);
+  const trimmedEmail = getTrimmedString(email);
+  const trimmedPassword = getTrimmedString(password);
 
-  if (!name || !name.trim()) {
+  if (!trimmedName) {
     return res.status(400).json({ error: 'O nome é obrigatório.' });
   }
-  if (!email || !email.trim()) {
+  if (!trimmedEmail) {
     return res.status(400).json({ error: 'O e-mail é obrigatório.' });
   }
-  if (!password || !password.trim()) {
+  if (!trimmedPassword) {
     return res.status(400).json({ error: 'A senha é obrigatória.' });
   }
 
   try {
     // Verifica se e-mail já existe
-    const checkEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(email.trim());
+    const checkEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(trimmedEmail);
     if (checkEmail) {
       return res.status(400).json({ error: 'Este e-mail já está cadastrado.' });
     }
 
     // Criptografa a senha
     const salt = crypto.randomBytes(16).toString('hex');
-    const hash = crypto.scryptSync(password.trim(), salt, 64).toString('hex');
+    const hash = crypto.scryptSync(trimmedPassword, salt, 64).toString('hex');
     const hashedPassword = `${salt}:${hash}`;
 
     const stmt = db.prepare('INSERT INTO users (name, email, password) VALUES (?, ?, ?)');
-    const result = stmt.run(name.trim(), email.trim(), hashedPassword);
+    const result = stmt.run(trimmedName, trimmedEmail, hashedPassword);
     
     const userId = Number(result.lastInsertRowid);
+    const session = createSession(userId);
+    setSessionCookie(req, res, session.token);
     res.status(201).json({
       message: 'Usuário cadastrado com sucesso!',
-      user: { id: userId, name: name.trim(), email: email.trim() }
+      user: { id: userId, name: trimmedName, email: trimmedEmail },
+      expiresAt: session.expiresAt
     });
   } catch (error) {
     console.error('Erro ao registrar usuário:', error);
@@ -149,45 +318,45 @@ app.post('/api/auth/register', (req, res) => {
 
 // Login do Usuário
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
+  const trimmedEmail = getTrimmedString(email);
+  const trimmedPassword = getTrimmedString(password);
 
-  if (!email || !email.trim()) {
+  if (!trimmedEmail) {
     return res.status(400).json({ error: 'O e-mail é obrigatório.' });
   }
-  if (!password || !password.trim()) {
+  if (!trimmedPassword) {
     return res.status(400).json({ error: 'A senha é obrigatória.' });
   }
 
   try {
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim());
-    if (!user) {
-      return res.status(400).json({ error: 'Usuário não encontrado.' });
-    }
-
-    // Validação da senha criptografada
-    if (!user.password) {
-      return res.status(400).json({ error: 'Senha incorreta para esta conta.' });
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(trimmedEmail);
+    if (!user || !user.password) {
+      return res.status(400).json({ error: 'E-mail ou senha inválidos.' });
     }
 
     if (user.password.includes(':') && user.password.split(':')[0].length === 32) {
       const [salt, key] = user.password.split(':');
-      const hashedBuffer = crypto.scryptSync(password.trim(), salt, 64);
+      const hashedBuffer = crypto.scryptSync(trimmedPassword, salt, 64);
       const keyBuffer = Buffer.from(key, 'hex');
       
       const match = hashedBuffer.length === keyBuffer.length && crypto.timingSafeEqual(hashedBuffer, keyBuffer);
       if (!match) {
-        return res.status(400).json({ error: 'Senha incorreta para esta conta.' });
+        return res.status(400).json({ error: 'E-mail ou senha inválidos.' });
       }
     } else {
       // Fallback para senhas não migradas (se houver alguma que escapou da migração)
-      if (password.trim() !== user.password) {
-        return res.status(400).json({ error: 'Senha incorreta para esta conta.' });
+      if (trimmedPassword !== user.password) {
+        return res.status(400).json({ error: 'E-mail ou senha inválidos.' });
       }
     }
 
+    const session = createSession(user.id);
+    setSessionCookie(req, res, session.token);
     res.json({
       message: 'Login realizado com sucesso!',
-      user: { id: user.id, name: user.name, email: user.email }
+      user: { id: user.id, name: user.name, email: user.email },
+      expiresAt: session.expiresAt
     });
   } catch (error) {
     console.error('Erro no login:', error);
@@ -195,9 +364,49 @@ app.post('/api/auth/login', (req, res) => {
   }
 });
 
+// Logout do Usuário
+app.post('/api/auth/logout', (req, res) => {
+  const token = getSessionCookie(req.headers.cookie);
+  if (token) {
+    try {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(hashToken(token));
+    } catch (error) {
+      console.error('Erro ao encerrar sessão:', error);
+      return res.status(500).json({ error: 'Erro interno ao encerrar sessão.' });
+    }
+  }
+  clearSessionCookie(req, res);
+  res.json({ message: 'Logout realizado com sucesso!' });
+});
+
+// Verificar Sessão Atual (sem gerar 401 no console quando deslogado)
+app.get('/api/auth/session', (req, res) => {
+  const token = getSessionCookie(req.headers.cookie);
+  try {
+    const result = lookupSession(token);
+    if (result.status !== 'valid') {
+      if (result.status === 'invalid' || result.status === 'expired') {
+        clearSessionCookie(req, res);
+      }
+      return res.json({ authenticated: false, user: null, expiresAt: null });
+    }
+    return res.json({
+      authenticated: true,
+      user: result.user,
+      expiresAt: result.session.expiresAt
+    });
+  } catch (error) {
+    console.error('Erro ao verificar sessão:', error);
+    return res.status(500).json({ error: 'Erro interno no servidor.' });
+  }
+});
+
 // Obter Dados do Usuário Logado
 app.get('/api/auth/me', requireAuth, (req, res) => {
-  res.json({ user: { id: req.user.id, name: req.user.name, email: req.user.email } });
+  res.json({
+    user: { id: req.user.id, name: req.user.name, email: req.user.email },
+    expiresAt: req.session.expiresAt
+  });
 });
 
 
@@ -226,25 +435,31 @@ app.get('/api/wallets', requireAuth, (req, res) => {
 
 // Criar nova carteira
 app.post('/api/wallets', requireAuth, (req, res) => {
-  const { name, end_date, goal } = req.body;
+  const { name, end_date, goal } = req.body || {};
+  const trimmedName = getTrimmedString(name);
+  const parsedGoal = parseNonNegativeNumber(goal);
+  const parsedEndDate = parseOptionalDate(end_date);
 
-  if (!name || !name.trim()) {
+  if (!trimmedName) {
     return res.status(400).json({ error: 'O nome da carteira é obrigatório.' });
   }
-  if (goal === undefined || goal === null || isNaN(parseFloat(goal)) || parseFloat(goal) < 0) {
+  if (parsedGoal === null) {
     return res.status(400).json({ error: 'A meta financeira deve ser um valor positivo.' });
+  }
+  if (!parsedEndDate.ok) {
+    return res.status(400).json({ error: 'A data de prazo deve estar no formato AAAA-MM-DD.' });
   }
 
   try {
     const stmt = db.prepare('INSERT INTO wallets (name, end_date, goal, user_id) VALUES (?, ?, ?, ?)');
-    const result = stmt.run(name.trim(), end_date || null, parseFloat(goal), req.user.id);
+    const result = stmt.run(trimmedName, parsedEndDate.value, parsedGoal, req.user.id);
     
     const walletId = Number(result.lastInsertRowid);
     res.status(201).json({
       id: walletId,
-      name: name.trim(),
-      end_date: end_date || null,
-      goal: parseFloat(goal),
+      name: trimmedName,
+      end_date: parsedEndDate.value,
+      goal: parsedGoal,
       user_id: req.user.id,
       is_owner: 1
     });
@@ -257,12 +472,18 @@ app.post('/api/wallets', requireAuth, (req, res) => {
 // Editar carteira (apenas dono)
 app.put('/api/wallets/:id', requireAuth, (req, res) => {
   const walletId = parseInt(req.params.id, 10);
-  const { name, end_date, goal } = req.body;
+  const { name, end_date, goal } = req.body || {};
+  const trimmedName = getTrimmedString(name);
+  const parsedGoal = parseNonNegativeNumber(goal);
+  const parsedEndDate = parseOptionalDate(end_date);
 
   if (isNaN(walletId)) return res.status(400).json({ error: 'ID da carteira inválido.' });
-  if (!name || !name.trim()) return res.status(400).json({ error: 'O nome da carteira é obrigatório.' });
-  if (goal === undefined || goal === null || isNaN(parseFloat(goal)) || parseFloat(goal) < 0) {
+  if (!trimmedName) return res.status(400).json({ error: 'O nome da carteira é obrigatório.' });
+  if (parsedGoal === null) {
     return res.status(400).json({ error: 'A meta financeira deve ser um valor positivo.' });
+  }
+  if (!parsedEndDate.ok) {
+    return res.status(400).json({ error: 'A data de prazo deve estar no formato AAAA-MM-DD.' });
   }
 
   try {
@@ -271,9 +492,9 @@ app.put('/api/wallets/:id', requireAuth, (req, res) => {
     }
 
     const stmt = db.prepare('UPDATE wallets SET name = ?, end_date = ?, goal = ? WHERE id = ?');
-    stmt.run(name.trim(), end_date || null, parseFloat(goal), walletId);
+    stmt.run(trimmedName, parsedEndDate.value, parsedGoal, walletId);
 
-    res.json({ id: walletId, name: name.trim(), end_date: end_date || null, goal: parseFloat(goal), user_id: req.user.id, is_owner: 1 });
+    res.json({ id: walletId, name: trimmedName, end_date: parsedEndDate.value, goal: parsedGoal, user_id: req.user.id, is_owner: 1 });
   } catch (error) {
     console.error('Erro ao editar carteira:', error);
     res.status(500).json({ error: 'Erro ao editar carteira.' });
@@ -330,10 +551,11 @@ app.get('/api/wallets/:id/shares', requireAuth, (req, res) => {
 // Compartilhar carteira com um email
 app.post('/api/wallets/:id/share', requireAuth, (req, res) => {
   const walletId = parseInt(req.params.id, 10);
-  const { email } = req.body;
+  const { email } = req.body || {};
+  const trimmedEmail = getTrimmedString(email);
 
   if (isNaN(walletId)) return res.status(400).json({ error: 'ID da carteira inválido.' });
-  if (!email || !email.trim()) return res.status(400).json({ error: 'O e-mail é obrigatório.' });
+  if (!trimmedEmail) return res.status(400).json({ error: 'O e-mail é obrigatório.' });
 
   try {
     if (!isWalletOwner(walletId, req.user.id)) {
@@ -341,7 +563,7 @@ app.post('/api/wallets/:id/share', requireAuth, (req, res) => {
     }
 
     // Busca usuário pelo e-mail
-    const targetUser = db.prepare('SELECT id, name, email FROM users WHERE email = ?').get(email.trim());
+    const targetUser = db.prepare('SELECT id, name, email FROM users WHERE email = ?').get(trimmedEmail);
     if (!targetUser) {
       return res.status(404).json({ error: 'Nenhum usuário cadastrado com este e-mail.' });
     }
@@ -419,14 +641,21 @@ app.get('/api/assets', requireAuth, (req, res) => {
 
 // Criar novo ativo
 app.post('/api/assets', requireAuth, (req, res) => {
-  const { name, bank, price, updated_price, created_date, expiration_date, wallet_id } = req.body;
+  const { name, bank, price, updated_price, created_date, expiration_date, wallet_id } = req.body || {};
+  const trimmedName = getTrimmedString(name);
+  const trimmedBank = getTrimmedString(bank);
+  const trimmedCreatedDate = getTrimmedString(created_date);
+  const parsedPrice = parseNonNegativeNumber(price);
+  const parsedUpdatedPrice = parseNonNegativeNumber(updated_price);
+  const parsedExpirationDate = parseOptionalDate(expiration_date);
   const wId = parseInt(wallet_id, 10);
 
-  if (!name || !name.trim()) return res.status(400).json({ error: 'O nome do ativo é obrigatório.' });
-  if (!bank || !bank.trim()) return res.status(400).json({ error: 'O banco emissor/custodiante é obrigatório.' });
-  if (price === undefined || isNaN(parseFloat(price)) || parseFloat(price) < 0) return res.status(400).json({ error: 'Preço inicial inválido.' });
-  if (updated_price === undefined || isNaN(parseFloat(updated_price)) || parseFloat(updated_price) < 0) return res.status(400).json({ error: 'Preço atualizado inválido.' });
-  if (!created_date || !created_date.trim()) return res.status(400).json({ error: 'A data de criação é obrigatória.' });
+  if (!trimmedName) return res.status(400).json({ error: 'O nome do ativo é obrigatório.' });
+  if (!trimmedBank) return res.status(400).json({ error: 'O banco emissor/custodiante é obrigatório.' });
+  if (parsedPrice === null) return res.status(400).json({ error: 'Preço inicial inválido.' });
+  if (parsedUpdatedPrice === null) return res.status(400).json({ error: 'Preço atualizado inválido.' });
+  if (!isValidIsoDate(trimmedCreatedDate)) return res.status(400).json({ error: 'A data de criação deve estar no formato AAAA-MM-DD.' });
+  if (!parsedExpirationDate.ok) return res.status(400).json({ error: 'A data de vencimento deve estar no formato AAAA-MM-DD.' });
   if (isNaN(wId)) return res.status(400).json({ error: 'ID de carteira inválido.' });
 
   try {
@@ -438,16 +667,16 @@ app.post('/api/assets', requireAuth, (req, res) => {
       INSERT INTO assets (name, bank, price, updated_price, created_date, expiration_date, wallet_id)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    const result = stmt.run(name.trim(), bank.trim(), parseFloat(price), parseFloat(updated_price), created_date.trim(), expiration_date || null, wId);
+    const result = stmt.run(trimmedName, trimmedBank, parsedPrice, parsedUpdatedPrice, trimmedCreatedDate, parsedExpirationDate.value, wId);
 
     res.status(201).json({
       id: Number(result.lastInsertRowid),
-      name: name.trim(),
-      bank: bank.trim(),
-      price: parseFloat(price),
-      updated_price: parseFloat(updated_price),
-      created_date: created_date.trim(),
-      expiration_date: expiration_date || null,
+      name: trimmedName,
+      bank: trimmedBank,
+      price: parsedPrice,
+      updated_price: parsedUpdatedPrice,
+      created_date: trimmedCreatedDate,
+      expiration_date: parsedExpirationDate.value,
       wallet_id: wId
     });
   } catch (error) {
@@ -459,14 +688,21 @@ app.post('/api/assets', requireAuth, (req, res) => {
 // Editar ativo
 app.put('/api/assets/:id', requireAuth, (req, res) => {
   const assetId = parseInt(req.params.id, 10);
-  const { name, bank, price, updated_price, created_date, expiration_date } = req.body;
+  const { name, bank, price, updated_price, created_date, expiration_date } = req.body || {};
+  const trimmedName = getTrimmedString(name);
+  const trimmedBank = getTrimmedString(bank);
+  const trimmedCreatedDate = getTrimmedString(created_date);
+  const parsedPrice = parseNonNegativeNumber(price);
+  const parsedUpdatedPrice = parseNonNegativeNumber(updated_price);
+  const parsedExpirationDate = parseOptionalDate(expiration_date);
 
   if (isNaN(assetId)) return res.status(400).json({ error: 'ID de ativo inválido.' });
-  if (!name || !name.trim()) return res.status(400).json({ error: 'O nome do ativo é obrigatório.' });
-  if (!bank || !bank.trim()) return res.status(400).json({ error: 'O banco emissor/custodiante é obrigatório.' });
-  if (price === undefined || isNaN(parseFloat(price)) || parseFloat(price) < 0) return res.status(400).json({ error: 'Preço inicial inválido.' });
-  if (updated_price === undefined || isNaN(parseFloat(updated_price)) || parseFloat(updated_price) < 0) return res.status(400).json({ error: 'Preço atualizado inválido.' });
-  if (!created_date || !created_date.trim()) return res.status(400).json({ error: 'A data de criação é obrigatória.' });
+  if (!trimmedName) return res.status(400).json({ error: 'O nome do ativo é obrigatório.' });
+  if (!trimmedBank) return res.status(400).json({ error: 'O banco emissor/custodiante é obrigatório.' });
+  if (parsedPrice === null) return res.status(400).json({ error: 'Preço inicial inválido.' });
+  if (parsedUpdatedPrice === null) return res.status(400).json({ error: 'Preço atualizado inválido.' });
+  if (!isValidIsoDate(trimmedCreatedDate)) return res.status(400).json({ error: 'A data de criação deve estar no formato AAAA-MM-DD.' });
+  if (!parsedExpirationDate.ok) return res.status(400).json({ error: 'A data de vencimento deve estar no formato AAAA-MM-DD.' });
 
   try {
     const asset = db.prepare('SELECT wallet_id FROM assets WHERE id = ?').get(assetId);
@@ -479,11 +715,11 @@ app.put('/api/assets/:id', requireAuth, (req, res) => {
       SET name = ?, bank = ?, price = ?, updated_price = ?, created_date = ?, expiration_date = ?
       WHERE id = ?
     `);
-    stmt.run(name.trim(), bank.trim(), parseFloat(price), parseFloat(updated_price), created_date.trim(), expiration_date || null, assetId);
+    stmt.run(trimmedName, trimmedBank, parsedPrice, parsedUpdatedPrice, trimmedCreatedDate, parsedExpirationDate.value, assetId);
 
     res.json({
-      id: assetId, name: name.trim(), bank: bank.trim(), price: parseFloat(price), updated_price: parseFloat(updated_price),
-      created_date: created_date.trim(), expiration_date: expiration_date || null, wallet_id: asset.wallet_id
+      id: assetId, name: trimmedName, bank: trimmedBank, price: parsedPrice, updated_price: parsedUpdatedPrice,
+      created_date: trimmedCreatedDate, expiration_date: parsedExpirationDate.value, wallet_id: asset.wallet_id
     });
   } catch (error) {
     console.error('Erro ao editar ativo:', error);
